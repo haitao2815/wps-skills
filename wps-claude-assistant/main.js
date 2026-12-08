@@ -1,6 +1,6 @@
 /**
  * Input: MCP Server 指令与加载项事件
- * Output: WPS 应用侧执行结果
+ * Output: WPS 应用侧执行结果；轮询请求中断后自动重试
  * Pos: macOS WPS 加载项主入口。一旦我被修改，请更新我的头部注释，以及所属文件夹的md。
  * Claude助手 - Mac版（轮询模式）
  * 加载项作为HTTP客户端，轮询MCP Server获取命令
@@ -17,6 +17,8 @@ var CONFIG = {
 
 var _ribbonUI = null;
 var _pollTimer = null;
+var _pollRequest = null;
+var _pollWatchdog = null;
 var _isPolling = false;
 
 // ==================== 加载项生命周期 ====================
@@ -37,30 +39,48 @@ function OnStatusClick() {
 // ==================== 轮询逻辑 ====================
 
 function startPolling() {
-    if (_pollTimer) return;
+    if (_isPolling) return;
     _isPolling = true;
     console.log('开始轮询 MCP Server: ' + CONFIG.SERVER_URL);
     poll();
 }
 
 function stopPolling() {
-    if (_pollTimer) {
+    _isPolling = false;
+    if (_pollTimer !== null) {
         clearTimeout(_pollTimer);
         _pollTimer = null;
     }
-    _isPolling = false;
+    if (_pollRequest) {
+        var xhr = _pollRequest;
+        finishPoll(xhr);
+        xhr.abort();
+    }
     console.log('停止轮询');
 }
 
-function poll() {
-    if (!_isPolling) return;
+function finishPoll(xhr) {
+    if (_pollRequest !== xhr) return false;
+    _pollRequest = null;
+    if (_pollWatchdog !== null) {
+        clearTimeout(_pollWatchdog);
+        _pollWatchdog = null;
+    }
+    return true;
+}
 
+function poll() {
+    if (!_isPolling || _pollRequest) return;
+
+    var xhr;
     try {
-        var xhr = new XMLHttpRequest();
+        xhr = new XMLHttpRequest();
+        _pollRequest = xhr;
         xhr.open('GET', CONFIG.SERVER_URL + '/poll', true);
         xhr.timeout = 5000;
 
         xhr.onload = function() {
+            if (!finishPoll(xhr)) return;
             if (xhr.status === 200) {
                 try {
                     var response = JSON.parse(xhr.responseText);
@@ -75,24 +95,39 @@ function poll() {
         };
 
         xhr.onerror = function() {
+            if (!finishPoll(xhr)) return;
             console.log('轮询失败，服务器可能未启动');
             scheduleNextPoll();
         };
 
         xhr.ontimeout = function() {
+            if (!finishPoll(xhr)) return;
             console.log('轮询超时 (' + xhr.timeout + 'ms)，将重新尝试');
             scheduleNextPoll();
         };
 
+        xhr.onabort = function() {
+            if (finishPoll(xhr)) scheduleNextPoll();
+        };
+
+        // WPS 宿主未派发 XHR 结束事件时，作废旧请求并恢复轮询。
+        _pollWatchdog = setTimeout(function() {
+            if (!finishPoll(xhr)) return;
+            try { xhr.abort(); } finally { scheduleNextPoll(); }
+        }, xhr.timeout + CONFIG.POLL_INTERVAL);
         xhr.send();
     } catch (e) {
         console.error('轮询异常:', e);
-        scheduleNextPoll();
+        if (!xhr || finishPoll(xhr)) scheduleNextPoll();
     }
 }
 
 function scheduleNextPoll() {
-    _pollTimer = setTimeout(poll, CONFIG.POLL_INTERVAL);
+    if (!_isPolling || _pollTimer !== null) return;
+    _pollTimer = setTimeout(function() {
+        _pollTimer = null;
+        poll();
+    }, CONFIG.POLL_INTERVAL);
 }
 
 function sendResult(requestId, result) {
